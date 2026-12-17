@@ -24,13 +24,17 @@
 namespace bh_d70 {
 
 constexpr std::uint32_t SHM_MAGIC = 0x42483730;   // "BH70"
-constexpr std::uint32_t SHM_VERSION = 3;
+constexpr std::uint32_t SHM_VERSION = 4;
 
 // --- panel: ekran, diody i rozkazy --------------------------------------
 // Ekran firmware'u ma 240 x 64 piksele, jeden bit na piksel (zapalony = 1).
 constexpr std::uint32_t EKRAN_SZER = 240;
 constexpr std::uint32_t EKRAN_WYS = 64;
 constexpr std::uint32_t EKRAN_BAJTOW = EKRAN_SZER * EKRAN_WYS / 8;
+
+// Pamięć instrumentu widziana przez przeglądarkę brzmień (wersja 4)
+constexpr std::uint32_t PAMIEC_BATERIA = 0x8000;   // pamięć z baterią: brzmienia
+constexpr std::uint32_t PAMIEC_ROBOCZA = 0x4000;   // RAM procesora 0xC000-0xFFFF
 
 // Pierścień rozkazów z panelu wtyczki do emulatora (naciśnięcia, suwaki, pokrętło).
 constexpr std::uint32_t ROZKAZOW = 256;
@@ -91,6 +95,15 @@ struct shm_block
 	std::atomic<std::uint32_t> przyciski_hi;   // banki KEY4-KEY7
 	std::atomic<std::uint32_t> suwaki_lo;      // wejscia analogowe 0-3, po bajcie (0-100)
 	std::atomic<std::uint32_t> suwaki_hi;      // wejscia analogowe 4-7
+
+	// --- pamiec instrumentu (wersja 4) ---
+	// Kopia pamieci z bateria (brzmienia, 32 KB) i pamieci roboczej procesora
+	// (adresy 0xC000-0xFFFF, 16 KB). Z niej przegladarka brzmien czyta nazwy
+	// i to, co jest teraz wybrane. Emulator odswieza ja kilka razy na sekunde;
+	// licznik jest nieparzysty w trakcie kopiowania (czytajacy powtarza wtedy odczyt).
+	std::atomic<std::uint32_t> pamiec_licznik;
+	std::uint8_t pamiec_bateria[PAMIEC_BATERIA];
+	std::uint8_t pamiec_robocza[PAMIEC_ROBOCZA];
 };
 
 inline std::uint32_t shm_queued(const shm_block *b)

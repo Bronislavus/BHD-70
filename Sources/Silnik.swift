@@ -7,6 +7,9 @@ import Foundation
 
 public final class Silnik {
     private var uchwyt: OpaquePointer?
+    /// Wersja firmware'u, na której gra instrument („v119”, „v116”…). Od niej
+    /// zależy układ pamięci, z którego przeglądarka czyta nazwy brzmień.
+    public private(set) var wersjaFirmware = "v119"
 
     /// Folder na pamięć brzmień i plik wymiany – wspólny dla aplikacji i wtyczki.
     public static var folderStanu: URL {
@@ -96,6 +99,8 @@ public final class Silnik {
         guard let u = bhd70_utworz(z.emulator, z.romy, stan.path) else { return nil }
         uchwyt = u
         if let w = z.wersja { bhd70_wersja_firmware(u, w) }
+        // Bez wskazanej wersji emulator bierze domyślną, czyli 1.19
+        wersjaFirmware = z.wersja ?? "v119"
     }
 
     // MARK: - Brzmienia z własnego instrumentu
@@ -241,6 +246,24 @@ public final class Silnik {
     /// podłącza to, co pojawiło się później.
     public func sluchajMidi(_ wlacz: Bool, zrodlo: String = "") {
         if let w = wsk { bhd70_sluchaj_midi(w, wlacz ? 1 : 0, zrodlo.isEmpty ? nil : zrodlo) }
+    }
+
+    // MARK: - Pamięć instrumentu (przeglądarka brzmień)
+
+    public static let pamiecBateriaBajtow = Int(BHD70_PAMIEC_BATERIA)
+    public static let pamiecRoboczaBajtow = Int(BHD70_PAMIEC_ROBOCZA)
+
+    /// Kopia pamięci z baterią (brzmienia) i pamięci roboczej procesora.
+    /// Zwraca licznik odświeżenia; 0 = kopii jeszcze nie ma, bufory nietknięte.
+    public func pamiec(bateria: inout [UInt8], robocza: inout [UInt8]) -> UInt32 {
+        guard let w = wsk,
+              bateria.count >= Silnik.pamiecBateriaBajtow,
+              robocza.count >= Silnik.pamiecRoboczaBajtow else { return 0 }
+        return bateria.withUnsafeMutableBufferPointer { b in
+            robocza.withUnsafeMutableBufferPointer { r in
+                bhd70_pamiec(w, b.baseAddress, r.baseAddress)
+            }
+        }
     }
 
     public func polowka(wGore: Bool, trzymane: Bool) {

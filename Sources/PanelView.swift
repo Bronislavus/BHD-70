@@ -143,9 +143,11 @@ public struct PanelView: View {
     /// Wysokość nagłówka serii i stopki nad/pod panelem
     static let gora: CGFloat = 74
     static let dol: CGFloat = 30
+    /// Pasek przeglądarki brzmień między nagłówkiem a panelem
+    static let pasek: CGFloat = 38
     /// Zalecana wielkość okna wtyczki
     public static let rozmiar = CGSize(width: panelRozmiar.width + 36,
-                                       height: panelRozmiar.height + gora + dol)
+                                       height: panelRozmiar.height + gora + pasek + dol)
 
     private let silnik: Silnik?
     /// Podane tylko w programie na Maca – wtyczka ustawień audio nie ma
@@ -159,6 +161,10 @@ public struct PanelView: View {
     @State private var ciagniety: Int?
     @State private var instrukcja = false
     @State private var okienkoSysex = false
+    /// Przeglądarka brzmień: nazwy z pamięci instrumentu, wybieranie przyciskami panelu
+    @StateObject private var biblioteka: BibliotekaBrzmien
+    /// Zamiast panelu – strona przeglądarki
+    @State private var przegladarka = false
     /// Poziom wyjścia w decybelach – zapamiętywany między uruchomieniami
 
 
@@ -172,19 +178,30 @@ public struct PanelView: View {
                                                       zapamietuj: ustawieniaAudio != nil))
         _sysex = StateObject(wrappedValue: WgrywanieSysex(silnik: silnik,
                                                           poRestarcie: poRestarcie))
+        _biblioteka = StateObject(wrappedValue: BibliotekaBrzmien(silnik: silnik))
     }
 
     public var body: some View {
         GeometryReader { geo in
             let dostepnaW = max(1, geo.size.width - 36)
-            let dostepnaH = max(1, geo.size.height - Self.gora - Self.dol)
+            let dostepnaH = max(1, geo.size.height - Self.gora - Self.pasek - Self.dol)
             let skala = min(dostepnaW / Self.panelRozmiar.width,
                             dostepnaH / Self.panelRozmiar.height)
             VStack(spacing: 0) {
                 naglowek
                     .frame(height: Self.gora)
                     .padding(.horizontal, 18)
-                panel
+                PasekBrzmien(biblioteka: biblioteka, przegladarka: $przegladarka, gotowy: model.gotowy)
+                    .frame(width: max(560, Self.panelRozmiar.width * skala), height: Self.pasek,
+                           alignment: .center)
+                    .padding(.bottom, 2)
+                Group {
+                    if przegladarka {
+                        PrzegladarkaView(biblioteka: biblioteka, gotowy: model.gotowy)
+                    } else {
+                        panel
+                    }
+                }
                     .frame(width: Self.panelRozmiar.width, height: Self.panelRozmiar.height)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10)
@@ -463,6 +480,11 @@ public struct PanelView: View {
 
     private var napisy: some View {
         ForEach(Array(PanelUklad.napisy.enumerated()), id: \.offset) { _, n in
+            if let s = Self.skrot(n) {
+                NapisSkrotu(tekst: n.tekst, pole: n.pole, podpowiedz: s.podpowiedz) {
+                    nacisnijSkrot(bank: s.bank, bit: s.bit)
+                }
+            } else {
             Text(Self.pomijamy(n) ? "" : n.tekst)
                 // Nieco mniejsza czcionka niż pole napisu – napis ma mieć wokół
                 // siebie trochę powietrza, tak jak nadruk na panelu
@@ -474,6 +496,39 @@ public struct PanelView: View {
                 .offset(x: n.pole.minX, y: n.pole.minY)
                 // Napisy leżą na przyciskach – klikać ma się przycisk pod spodem
                 .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// Pod przyciskami PLAY, EDIT i PCM CARD są nadrukowane nawiasy z napisami
+    /// PANIC (PLAY + EDIT) i ROM PLAY (PLAY + PCM CARD). Na D-70 trzyma się PLAY
+    /// i naciska drugi przycisk – myszą nie da się nacisnąć dwóch naraz, więc
+    /// robi to kliknięcie w napis. Drugi przycisk: KEY5, EDIT bit 7, PCM CARD bit 0.
+    private static func skrot(_ n: PanelUklad.Napis) -> (bank: UInt8, bit: UInt8, podpowiedz: String)? {
+        switch n.tekst {
+        case "PANIC":
+            return (5, 7, tr("PANIC – ucisza zawieszone dźwięki. Kliknięcie przytrzymuje PLAY i naciska EDIT.",
+                             "PANIC – silences stuck notes. A click holds PLAY and presses EDIT."))
+        case "ROM PLAY":
+            return (5, 0, tr("ROM PLAY – utwór demo Rolanda. Kliknięcie przytrzymuje PLAY i naciska PCM CARD. Potem F1 = Start, F2 = Stop, EXIT = wyjście.",
+                             "ROM PLAY – Roland's demo song. A click holds PLAY and presses PCM CARD. Then F1 = Start, F2 = Stop, EXIT = leave."))
+        default:
+            return nil
+        }
+    }
+
+    /// Kolejność ma znaczenie (próba w emulatorze): najpierw PLAY, a dopiero
+    /// gdy jest trzymany – drugi przycisk. Oba naraz firmware bierze za samo PLAY.
+    private func nacisnijSkrot(bank: UInt8, bit: UInt8) {
+        guard let silnik else { return }
+        Task { @MainActor in
+            silnik.przycisk(bank: 6, bit: 7, wcisniety: true)        // PLAY
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            silnik.przycisk(bank: bank, bit: bit, wcisniety: true)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            silnik.przycisk(bank: bank, bit: bit, wcisniety: false)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            silnik.przycisk(bank: 6, bit: 7, wcisniety: false)
         }
     }
 
@@ -625,6 +680,29 @@ struct EkranView: View {
 }
 
 // MARK: - Przycisk panelu
+
+/// Napis-skrót (PANIC, ROM PLAY): wygląda jak nadruk, ale da się w niego kliknąć
+private struct NapisSkrotu: View {
+    let tekst: String
+    let pole: CGRect
+    let podpowiedz: String
+    let akcja: () -> Void
+    @State private var nad = false
+
+    var body: some View {
+        Text(tekst)
+            .font(.system(size: max(6, pole.height * 0.78), weight: .medium, design: .monospaced))
+            .foregroundColor(nad ? Theme.accent : Theme.muted)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .frame(width: pole.width + 8, height: pole.height + 4)
+            .contentShape(Rectangle())
+            .onHover { nad = $0 }
+            .onTapGesture { akcja() }
+            .help(podpowiedz)
+            .offset(x: pole.minX - 4, y: pole.minY - 2)
+    }
+}
 
 struct PrzyciskView: View {
     let wcisniety: Bool

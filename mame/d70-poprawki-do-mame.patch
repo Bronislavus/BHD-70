@@ -92,27 +92,59 @@ index 81723e11..708a345b 100644
  end
  
 diff --git a/src/devices/cpu/mcs96/i8x9x.cpp b/src/devices/cpu/mcs96/i8x9x.cpp
-index ec8c5009..9b67ceee 100644
+index ec8c5009..893c4792 100644
 --- a/src/devices/cpu/mcs96/i8x9x.cpp
 +++ b/src/devices/cpu/mcs96/i8x9x.cpp
-@@ -11,6 +11,7 @@
+@@ -9,8 +9,13 @@
+ ***************************************************************************/
+ 
  #include "emu.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
  #include "i8x9x.h"
  #include "i8x9xd.h"
 +#include "i8xc196d.h"
  
  #include <bit>
  
-@@ -52,7 +53,7 @@ std::unique_ptr<util::disasm_interface> i8x9x_device::create_disassembler()
+@@ -24,7 +29,7 @@ i8x9x_device::i8x9x_device(const machine_config &mconfig, device_type type, cons
+ 	m_out_p1_cb(*this), m_in_p1_cb(*this, 0xff),
+ 	m_out_p2_cb(*this), m_in_p2_cb(*this, 0xc2),
+ 	m_p1_driven_mask(0),
+-	base_timer2(0), ad_done(0), hsi_mode(0), hsi_status(0), hso_command(0), ad_command(0), hso_active(0), hso_time(0), ad_result(0), pwm_control(0),
++	base_timer2(0), ad_done(0), timer1_ovf(0), hsi_mode(0), hsi_status(0), hso_command(0), ad_command(0), hso_active(0), hso_time(0), ad_result(0), pwm_control(0),
+ 	port1(0), port2(0),
+ 	ios0(0), ios1(0), ioc0(0), ioc1(0), extint(false),
+ 	sbuf(0), sp_con(0), sp_stat(0), serial_send_buf(0), baud_reg(0), brh(false),
+@@ -52,7 +57,24 @@ std::unique_ptr<util::disasm_interface> i8x9x_device::create_disassembler()
  void i8x9x_device::device_start()
  {
  	mcs96_device::device_start();
 -	cycles_scaling = 3;
 +	cycles_scaling = i8x9x_state_clocks();
++	// BH D-70: instruction timing. The 80C196KB gets its own tables and the
++	// external bus model (see kb_decode in mcs96.cpp) with one wait state per
++	// bus cycle: READY is tied low on the D-70 main board and CCR IRC limits
++	// the wait to one state. BH_D70_WAIT=<n> sets another number of wait
++	// states; BH_D70_CPU=8096 goes back to MAME's NMOS 8096 tables (then
++	// BH_D70_WAIT adds wait states the old, rougher way).
++	{
++		char const *cpu = std::getenv("BH_D70_CPU");
++		char const *w = std::getenv("BH_D70_WAIT");
++		int const waits = w ? std::max(0, std::atoi(w)) : 1;
++		kb_timing = i8x9x_state_clocks() == 2 && !(cpu && !std::strcmp(cpu, "8096"));
++		kb_profile = std::getenv("BH_D70_PROFIL") != nullptr;
++		if(kb_timing)
++			kb_wait = waits;
++		else if(w)
++			wait_clocks = waits * i8x9x_state_clocks();
++	}
  
  	state_add(I8X9X_HSI_MODE,    "HSI_MODE",    hsi_mode);
  	state_add<u8>(I8X9X_HSI_STATUS, "HSI_STATUS",
-@@ -75,6 +76,11 @@ void i8x9x_device::device_start()
+@@ -75,6 +97,11 @@ void i8x9x_device::device_start()
  	state_add(I8X9X_IOC1,        "IOC1",        ioc1);
  	state_add<u8>(I8X9X_IOS0,    "IOS0",        [this]() -> u8 { return ios0; }, [this](u8 data) { ios0_w(data); });
  	state_add(I8X9X_IOS1,        "IOS1",        ios1);
@@ -124,7 +156,23 @@ index ec8c5009..9b67ceee 100644
  
  	save_item(STRUCT_MEMBER(hso_info, command));
  	save_item(STRUCT_MEMBER(hso_info, time));
-@@ -190,6 +196,10 @@ u32 i8x9x_device::serial_bit_clocks() const
+@@ -85,6 +112,7 @@ void i8x9x_device::device_start()
+ 
+ 	save_item(NAME(base_timer2));
+ 	save_item(NAME(ad_done));
++	save_item(NAME(timer1_ovf));
+ 	save_item(NAME(hsi_mode));
+ 	save_item(NAME(hsi_status));
+ 	save_item(NAME(hso_command));
+@@ -130,6 +158,7 @@ void i8x9x_device::device_reset()
+ 	hso_command = 0;
+ 	hso_time = 0;
+ 	timer2_reset(total_cycles());
++	timer1_ovf = timer1_overflow_after(total_cycles());
+ 	port1 = 0xff;
+ 	port2 = 0xc1 & i8x9x_p2_mask(); // P2.5 is cleared
+ 	ios0 = ios1 = 0x00;
+@@ -190,6 +219,10 @@ u32 i8x9x_device::serial_bit_clocks() const
  		return 960;
  
  	u32 const divisor = (baud_reg & 0x7fff) + 1;
@@ -135,7 +183,7 @@ index ec8c5009..9b67ceee 100644
  	return ((sp_con & 3) == 0 ? 4 : 64) * divisor;
  }
  
-@@ -243,6 +253,8 @@ void i8x9x_device::serial_tx_done()
+@@ -243,6 +276,8 @@ void i8x9x_device::serial_tx_done()
  	sp_con &= ~0x10; // TB8 is cleared after each transmission
  	m_serial_tx_cb(serial_send_buf);
  	pending_irq |= IRQ_SERIAL;
@@ -144,7 +192,7 @@ index ec8c5009..9b67ceee 100644
  	sp_stat |= 0x20;
  	check_irq();
  }
-@@ -400,6 +412,8 @@ void i8x9x_device::rx_event(u64 current_time)
+@@ -400,6 +435,8 @@ void i8x9x_device::rx_event(u64 current_time)
  		}
  		sp_stat |= 0x40;
  		pending_irq |= IRQ_SERIAL;
@@ -153,7 +201,7 @@ index ec8c5009..9b67ceee 100644
  		check_irq();
  		return;
  	}
-@@ -426,12 +440,41 @@ void i8x9x_device::internal_regs(address_map &map)
+@@ -426,12 +463,41 @@ void i8x9x_device::internal_regs(address_map &map)
  	map(0x0f, 0x0f).rw(FUNC(i8x9x_device::port1_r), FUNC(i8x9x_device::port1_w));
  	map(0x10, 0x10).rw(FUNC(i8x9x_device::port2_r), FUNC(i8x9x_device::port2_w));
  	map(0x11, 0x11).rw(FUNC(i8x9x_device::sp_stat_r), FUNC(i8x9x_device::sp_con_w));
@@ -195,7 +243,7 @@ index ec8c5009..9b67ceee 100644
  void i8x9x_device::ad_command_w(u8 data)
  {
  	ad_command = data & 0xf;
-@@ -645,12 +688,14 @@ void i8x9x_device::serial_w(u8 val)
+@@ -645,12 +711,14 @@ void i8x9x_device::serial_w(u8 val)
  	sbuf = val;
  	sp_stat |= 0x40;
  	pending_irq |= IRQ_SERIAL;
@@ -213,7 +261,51 @@ index ec8c5009..9b67ceee 100644
  
  u16 i8x9x_device::timer_value(int timer, u64 current_time) const
  {
-@@ -846,6 +891,20 @@ n8097bh_device::n8097bh_device(const machine_config &mconfig, const char *tag, d
+@@ -669,6 +737,14 @@ u64 i8x9x_device::timer_time_until(int timer, u64 current_time, u16 timer_value)
+ 	return timer_base + ((delta + tdelta) * TIMER_DIVISOR);
+ }
+ 
++// Timer 1 is free running (it counts from reset and cannot be written), so it
++// overflows every 0x10000 ticks.
++u64 i8x9x_device::timer1_overflow_after(u64 current_time) const
++{
++	u64 const period = u64(0x10000) * TIMER_DIVISOR;
++	return (current_time / period + 1) * period;
++}
++
+ void i8x9x_device::timer2_reset(u64 current_time)
+ {
+ 	base_timer2 = current_time;
+@@ -767,6 +843,18 @@ void i8x9x_device::internal_update(u64 current_time)
+ 		check_irq();
+ 	}
+ 
++	// Timer 1 overflow sets IOS1.5 and, when IOC1.2 is set, requests the timer
++	// overflow interrupt (vector 2000h). The Roland D-70 counts these overflows
++	// as the time base of ROM Play (and to refresh the MIDI running status).
++	if(timer1_ovf && current_time >= timer1_ovf) {
++		ios1 |= 0x20;
++		if(BIT(ioc1, 2)) {
++			pending_irq |= IRQ_TIMER;
++			check_irq();
++		}
++		timer1_ovf = timer1_overflow_after(current_time);
++	}
++
+ 	// Serial port bit events. Each one schedules the next relative to its
+ 	// own deadline, so bit timing doesn't drift when an update runs late.
+ 	while(tx_next && current_time >= tx_next)
+@@ -798,6 +886,9 @@ void i8x9x_device::internal_update(u64 current_time)
+ 	if(ad_done && (!event_time || ad_done < event_time))
+ 		event_time = ad_done;
+ 
++	if(timer1_ovf && (!event_time || timer1_ovf < event_time))
++		event_time = timer1_ovf;
++
+ 	if(tx_next && (!event_time || tx_next < event_time))
+ 		event_time = tx_next;
+ 
+@@ -846,6 +937,20 @@ n8097bh_device::n8097bh_device(const machine_config &mconfig, const char *tag, d
  {
  }
  
@@ -234,7 +326,7 @@ index ec8c5009..9b67ceee 100644
  p8098_device::p8098_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock) :
  	i8x9x_device(mconfig, P8098, tag, owner, clock, 8)
  {
-@@ -858,7 +917,9 @@ p8798_device::p8798_device(const machine_config &mconfig, const char *tag, devic
+@@ -858,7 +963,9 @@ p8798_device::p8798_device(const machine_config &mconfig, const char *tag, devic
  
  DEFINE_DEVICE_TYPE(C8095_90, c8095_90_device, "c8095_90", "Intel C8095-90")
  DEFINE_DEVICE_TYPE(N8097BH, n8097bh_device, "n8097bh", "Intel N8097BH")
@@ -245,7 +337,7 @@ index ec8c5009..9b67ceee 100644
  #include "cpu/mcs96/i8x9x.hxx"
 +#include "cpu/mcs96/n80c196kb.hxx"
 diff --git a/src/devices/cpu/mcs96/i8x9x.h b/src/devices/cpu/mcs96/i8x9x.h
-index 7b07cf5d..3c86ff0d 100644
+index 7b07cf5d..41631cca 100644
 --- a/src/devices/cpu/mcs96/i8x9x.h
 +++ b/src/devices/cpu/mcs96/i8x9x.h
 @@ -41,7 +41,9 @@ public:
@@ -293,7 +385,23 @@ index 7b07cf5d..3c86ff0d 100644
  	struct hso_cam_entry {
  		u8 command;
  		u16 time;
-@@ -219,6 +234,36 @@ public:
+@@ -157,6 +172,7 @@ private:
+ 	hso_cam_entry hso_cam_hold;
+ 
+ 	u64 base_timer2, ad_done;
++	u64 timer1_ovf; // time of the next Timer 1 overflow
+ 	u8 hsi_mode, hsi_status, hso_command, ad_command, hso_active;
+ 	u16 hso_time, ad_result;
+ 	u8 pwm_control;
+@@ -187,6 +203,7 @@ private:
+ 
+ 	u16 timer_value(int timer, u64 current_time) const;
+ 	u64 timer_time_until(int timer, u64 current_time, u16 timer_value) const;
++	u64 timer1_overflow_after(u64 current_time) const;
+ 	void timer2_reset(u64 current_time);
+ 	void set_hsi_state(int pin, bool state);
+ 	void commit_hso_cam();
+@@ -219,6 +236,36 @@ public:
  	n8097bh_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
  };
  
@@ -330,7 +438,7 @@ index 7b07cf5d..3c86ff0d 100644
  class p8098_device : public i8x9x_device {
  public:
  	p8098_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
-@@ -240,6 +285,7 @@ protected:
+@@ -240,6 +287,7 @@ protected:
  };
  
  DECLARE_DEVICE_TYPE(C8095_90, c8095_90_device)
@@ -339,10 +447,20 @@ index 7b07cf5d..3c86ff0d 100644
  DECLARE_DEVICE_TYPE(P8098, p8098_device)
  DECLARE_DEVICE_TYPE(P8798, p8798_device)
 diff --git a/src/devices/cpu/mcs96/mcs96.cpp b/src/devices/cpu/mcs96/mcs96.cpp
-index 836247ef..bbccf6c7 100644
+index 836247ef..ea79ff87 100644
 --- a/src/devices/cpu/mcs96/mcs96.cpp
 +++ b/src/devices/cpu/mcs96/mcs96.cpp
-@@ -60,6 +60,8 @@ void mcs96_device::device_start()
+@@ -13,6 +13,9 @@
+ 
+ #include "endianness.h"
+ 
++#include <algorithm>
++#include <vector>
++
+ mcs96_device::mcs96_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, int data_width, address_map_constructor regs_map) :
+ 	cpu_device(mconfig, type, tag, owner, clock),
+ 	program_config("program", ENDIANNESS_LITTLE, data_width, 16),
+@@ -60,6 +63,8 @@ void mcs96_device::device_start()
  
  	save_item(NAME(inst_state));
  	save_item(NAME(pending_irq));
@@ -351,7 +469,19 @@ index 836247ef..bbccf6c7 100644
  	save_item(NAME(PC));
  	save_item(NAME(PPC));
  	save_item(NAME(PSW));
-@@ -102,7 +104,7 @@ void mcs96_device::recompute_bcount(uint64_t event_time)
+@@ -72,6 +77,11 @@ void mcs96_device::device_start()
+ 	save_item(NAME(m_long_index));
+ }
+ 
++void mcs96_device::device_stop()
++{
++	kb_report();
++}
++
+ void mcs96_device::device_reset()
+ {
+ 	PC = 0x2080;
+@@ -102,7 +112,7 @@ void mcs96_device::recompute_bcount(uint64_t event_time)
  
  void mcs96_device::check_irq()
  {
@@ -360,11 +490,399 @@ index 836247ef..bbccf6c7 100644
  }
  
  void mcs96_device::int_mask_w(u8 data)
+@@ -136,9 +146,12 @@ void mcs96_device::execute_run()
+ 
+ 	while(icount > 0) {
+ 		while(icount > bcount) {
+-			int picount = inst_state >= 0x200 ? -1 : icount;
++			// fetch states consume no cycles of their own, so only check opcodes
++			// (a sentinel of -1 misfired once wait states made icount reach -1)
++			bool const check = inst_state < 0x200;
++			int const picount = icount;
+ 			do_exec_full();
+-			if(icount == picount) {
++			if(check && icount == picount) {
+ 				fatalerror("Unhandled %x (%04x)\n", inst_state, PPC);
+ 			}
+ 		}
+@@ -214,8 +227,10 @@ void mcs96_device::any_w8(u16 adr, u8 data)
+ {
+ 	if (adr < 0x100)
+ 		regs->write_byte(adr, data);
+-	else
++	else {
++		bus_wait();
+ 		program->write_byte(adr, data);
++	}
+ }
+ 
+ void mcs96_device::any_w16(u16 adr, u16 data)
+@@ -223,16 +238,20 @@ void mcs96_device::any_w16(u16 adr, u16 data)
+ 	adr &= 0xfffe;
+ 	if (adr < 0x100)
+ 		regs->write_word(adr, data);
+-	else
++	else {
++		bus_wait();
+ 		program->write_word(adr, data);
++	}
+ }
+ 
+ u8 mcs96_device::any_r8(u16 adr)
+ {
+ 	if (adr < 0x100)
+ 		return regs->read_byte(adr);
+-	else
++	else {
++		bus_wait();
+ 		return program->read_byte(adr);
++	}
+ }
+ 
+ u16 mcs96_device::any_r16(u16 adr)
+@@ -240,8 +259,10 @@ u16 mcs96_device::any_r16(u16 adr)
+ 	adr &= 0xfffe;
+ 	if (adr < 0x100)
+ 		return regs->read_word(adr);
+-	else
++	else {
++		bus_wait();
+ 		return program->read_word(adr);
++	}
+ }
+ 
+ bool mcs96_device::memory_translate(int spacenum, int intention, offs_t &address, address_space *&target_space)
+@@ -443,4 +464,317 @@ u32 mcs96_device::shift(u32 value, unsigned width, unsigned count, shift_type ki
+ 	return value;
+ }
+ 
++// BH D-70: 80C196KB instruction timing and external bus model.
++//
++// State counts are the 80C196KB figures of the Intel instruction tables (a
++// state is two oscillator clocks), with the second figure where the operand
++// goes through the memory controller (address >= 100h).  The KB tables
++// assume the instruction is already in the prefetch queue and the bus has no
++// wait states.  The bus model adds the rest: every external bus cycle takes
++// 2 + wait states, data cycles stall the instruction for their wait states,
++// and code fetches use the bus time the instruction leaves free; when that is
++// not enough the queue runs dry and the CPU waits for its bytes.
++
++namespace {
++enum { M_DIR, M_IMM, M_IND, M_INC, M_SHORT, M_LONG };
++inline bool kb_ext(u16 a) { return a >= 0x100; }
++inline bool kb_mem(int m) { return m >= M_IND; }
++
++int kb_common(bool three, bool byte, int m, bool x)
++{
++	if(m == M_DIR) return three ? 5 : 4;
++	if(m == M_IMM) return three ? (byte ? 5 : 6) : (byte ? 4 : 5);
++	int const t = (three ? 7 : 6) + ((m == M_INC || m == M_LONG) ? 1 : 0);
++	return x ? t + (three ? 3 : 2) : t;
++}
++
++int kb_mul_byte(bool pre, bool three, int m, bool x)
++{
++	if(!kb_mem(m)) return pre ? 12 : 10;
++	int t;
++	if(m == M_IND) t = pre ? 14 : 12;
++	else if(m == M_INC) t = pre ? (three ? 13 : 15) : (three ? 12 : 13);
++	else if(m == M_SHORT) t = pre ? 15 : 12;
++	else t = pre ? 16 : 14;
++	if(x) {
++		if(pre) t += (m == M_INC && three) ? 2 : 3;
++		else if(m == M_IND) t += 3;
++		else if(m == M_INC) t += three ? 4 : 2;
++		else t += m == M_LONG ? 3 : 4;
++	}
++	return t;
++}
++
++int kb_mul_word(bool pre, int m, bool x)
++{
++	if(!kb_mem(m)) return (pre ? 16 : 14) + (m == M_IMM ? 1 : 0);
++	int t = pre ? 18 : 16;
++	if(m == M_INC || m == M_SHORT) t++;
++	else if(m == M_LONG) t += 2;
++	if(x) t += (!pre && m == M_INC) ? 2 : 3;
++	return t;
++}
++
++int kb_div(bool word, bool pre, int m, bool x)
++{
++	int t = word ? (pre ? 26 : 24) : (pre ? 18 : 16);
++	if(word && m == M_IMM) t++;
++	else if(kb_mem(m))
++		t += 2 + ((m == M_INC || m == M_LONG) ? 1 : 0) + ((m == M_SHORT || m == M_LONG) ? 1 : 0) + (x ? 3 : 0);
++	return t;
++}
++
++int kb_load(bool byte, int m, bool x)
++{
++	switch(m) {
++	case M_DIR: return 4;
++	case M_IMM: return byte ? 4 : 5;
++	case M_IND: return x ? 8 : 5;
++	case M_INC: return x ? 8 : 6;
++	case M_SHORT: return x ? 9 : 6;
++	default: return x ? 10 : 7;
++	}
++}
++
++int kb_store(int m, bool x)
++{
++	switch(m) {
++	case M_IND: return x ? 8 : 5;
++	case M_INC: return x ? 9 : 6;
++	case M_SHORT: return x ? 9 : 6;
++	default: return x ? 10 : 7;
++	}
++}
++} // anonymous namespace
++
++void mcs96_device::kb_decode()
++{
++	u8 b[8];
++	for(int i = 0; i != 8; i++)
++		b[i] = m_pr8(u16(PC + i));
++	auto const rb = util::little_endian_cast<u8>(register_file.target());
++	auto reg16 = [&](u8 r) -> u16 { r &= 0xfe; return r >= 0x18 ? register_file[(r - 0x18) >> 1] : 0; };
++	auto reg8 = [&](u8 r) -> u8 { return r >= 0x18 ? rb[r - 0x18] : 0; };
++	u16 const sp = reg16(0x18);
++
++	int p = 0;
++	bool pre = false;
++	u8 op = b[p++];
++	if(op == 0xfe) {
++		pre = true;
++		op = b[p++];
++	}
++	kb_op = (pre ? 0x100 : 0) | op;
++
++	int m = M_DIR;
++	u16 ea = 0;
++	bool x = false;
++	auto operand = [&](bool byteimm) {
++		switch(op & 3) {
++		case 0: m = M_DIR; p++; break;
++		case 1: m = M_IMM; p += byteimm ? 1 : 2; break;
++		case 2: { u8 const r = b[p++]; ea = reg16(r); m = (r & 1) ? M_INC : M_IND; break; }
++		default: {
++			u8 const r = b[p++];
++			if(r & 1) { ea = u16(reg16(r) + (b[p] | (b[p+1] << 8))); p += 2; m = M_LONG; }
++			else { ea = u16(reg16(r) + s8(b[p++])); m = M_SHORT; }
++			break;
++		}
++		}
++		x = kb_mem(m) && kb_ext(ea);
++	};
++
++	int e = -1, et = 0, d = 0;
++	bool cond = false, xfer = false;
++
++	if(op == 0x00) { p++; e = 3; }                                       // SKIP
++	else if(op <= 0x1f) {
++		u8 const lo = op & 0x0f;
++		bool const byte = op & 0x10;
++		if(lo == 0x04) { p += 2; e = 5; }                                  // XCH/XCHB direct
++		else if(lo == 0x0b) {                                              // XCH/XCHB indexed
++			op = 3; operand(byte); p++;
++			e = m == M_LONG ? (x ? 14 : 9) : (x ? 13 : 8);
++			d = x ? 2 : 0;
++		} else if(lo == 0x06) { p++; e = 4; }                              // EXT/EXTB
++		else if(lo == 1 || lo == 2 || lo == 3 || lo == 5 || lo == 7) { p++; e = 3; } // CLR NOT NEG DEC INC
++		else if(op == 0x0f) {                                              // NORML
++			u8 const v = b[p+1] & 0xfc;
++			p += 2;
++			u32 val = reg16(v) | (u32(reg16(v + 2)) << 16);
++			int n = 0;
++			while(n < 31 && s32(val) >= 0) { val <<= 1; n++; }
++			e = n ? 8 + n : 9;
++		} else if(lo >= 0x08 && lo != 0x0b && !(byte && lo >= 0x0c)) {    // shifts
++			u8 n = b[p];
++			p += 2;
++			if(n >= 0x10)
++				n = reg8(n) & 0x1f;
++			if(lo >= 0x0c) e = n ? 7 + n : 8;
++			else e = n ? 6 + n : 7;
++		}
++	} else if(op <= 0x27) { p++; e = 7; xfer = true; }                    // SJMP
++	else if(op <= 0x2f) {                                                 // SCALL
++		p++; bool const xs = kb_ext(u16(sp - 2));
++		e = xs ? 13 : 11; d = xs; xfer = true;
++	} else if(op <= 0x3f) { p += 2; e = 5; et = 9; cond = true; }         // JBC JBS
++	else if(op <= 0xbf) {
++		u8 const high = op >> 4, operation = (op >> 2) & 3;
++		bool const byte = high == 5 || high == 7 || high == 9 || high == 0xb;
++		bool const three = high == 4 || high == 5;
++		operand(byte || (operation == 3 && high >= 9));
++		p += three ? 2 : 1;
++		d = x ? 1 : 0;
++		if(high <= 7 && operation == 3)
++			e = byte ? kb_mul_byte(pre, three, m, x) : kb_mul_word(pre, m, x);
++		else if(high <= 9 && high >= 8 && operation == 3)
++			e = kb_div(!byte, pre, m, x);
++		else if(high >= 0xa && (operation == 0 || operation == 3))
++			e = kb_load(high == 0xb || operation == 3, m, x);
++		else
++			e = kb_common(three, byte, m, x);
++	} else if(op == 0xc0 || op == 0xc4) { p += 2; e = 4; }                // ST/STB direct
++	else if(op == 0xc1 || op == 0xcd) {                                   // BMOV BMOVI
++		u8 const cntr = b[p], ptrs = b[p+1];
++		p += 2;
++		u16 n = reg16(cntr), src = reg16(ptrs), dst = reg16(ptrs + 2);
++		e = op == 0xc1 ? 6 : 7;
++		for(; n; n--, src += 2, dst += 2) {
++			bool const xs = kb_ext(src), xd = kb_ext(dst);
++			e += xs ? (xd ? 14 : 11) : (xd ? 11 : 8);
++			d += xs + xd;
++		}
++	} else if(op == 0xc5) { p += 2; e = 7; }                              // CMPL
++	else if(op == 0xc2 || op == 0xc3 || op == 0xc6 || op == 0xc7) {       // ST/STB
++		operand(op >= 0xc6); p++;
++		e = kb_store(m, x); d = x;
++	} else if(op == 0xc8 || op == 0xc9) {                                 // PUSH direct, immediate
++		p += op == 0xc8 ? 1 : 2;
++		bool const xs = kb_ext(u16(sp - 2));
++		e = op == 0xc8 ? (xs ? 8 : 6) : (xs ? 9 : 7); d = xs;
++	} else if(op == 0xca || op == 0xcb) {                                 // PUSH memory
++		operand(false);
++		bool const xs = kb_ext(u16(sp - 2));
++		e = (m == M_IND ? 9 : m == M_LONG ? 11 : 10) + (xs ? 2 : 0) + (x ? 3 : 0);
++		d = xs + x;
++	} else if(op == 0xcc) {                                               // POP direct
++		p++; bool const xs = kb_ext(sp);
++		e = xs ? 11 : 8; d = xs;
++	} else if(op == 0xce || op == 0xcf) {                                 // POP memory
++		operand(false);
++		bool const xs = kb_ext(sp);
++		e = (m == M_IND ? 10 : m == M_LONG ? 12 : 11) + (xs ? 3 : 0) + (x ? 2 : 0);
++		d = xs + x;
++	} else if(op <= 0xdf && op >= 0xd0) { p++; e = 4; et = 8; cond = true; } // Jcond
++	else switch(op) {
++	case 0xe0: case 0xe1: p += 2; e = 5; et = 9; cond = true; break;      // DJNZ DJNZW
++	case 0xe3: p++; e = 7; xfer = true; break;                            // BR indirect
++	case 0xe7: p += 2; e = 7; xfer = true; break;                         // LJMP
++	case 0xef: { p += 2; bool const xs = kb_ext(u16(sp - 2)); e = xs ? 13 : 11; d = xs; xfer = true; break; } // LCALL
++	case 0xf0: { bool const xs = kb_ext(sp); e = xs ? 14 : 11; d = xs; xfer = true; break; } // RET
++	case 0xf2: { bool const xs = kb_ext(u16(sp - 2)); e = xs ? 8 : 6; d = xs; break; }        // PUSHF
++	case 0xf3: { bool const xs = kb_ext(sp); e = xs ? 10 : 7; d = xs; break; }                // POPF
++	case 0xf4: { bool const xs = kb_ext(u16(sp - 2)); e = xs ? 18 : 12; d = xs ? 2 : 0; break; } // PUSHA
++	case 0xf5: { bool const xs = kb_ext(sp); e = xs ? 18 : 12; d = xs ? 2 : 0; break; }       // POPA
++	case 0xf6: p++; e = 8; break;                                         // IDLPD
++	case 0xf7: { bool const xs = kb_ext(u16(sp - 2)); e = xs ? 18 : 16; d = xs + 1; xfer = true; break; } // TRAP
++	case 0xf8: case 0xf9: case 0xfa: case 0xfb: case 0xfc: case 0xfd: e = 2; break;
++	case 0xff: e = 15; xfer = true; break;
++	default: break;
++	}
++
++	kb_exec = e;
++	kb_exec_taken = et;
++	kb_data = d;
++	kb_len = p;
++	kb_seq = u16(PC + p);
++	kb_cond = cond;
++	kb_xfer = xfer;
++}
++
++int mcs96_device::kb_finish(int mame_states)
++{
++	if(kb_exec < 0) {
++		// not in the tables: keep MAME's figure, flush the queue to be safe
++		kb_queue = 0;
++		kb_bus = 0;
++		if(kb_profile) { kb_prof_n[kb_op]++; kb_prof_mame[kb_op] += mame_states; kb_prof_kb[kb_op] += mame_states; }
++		return mame_states;
++	}
++	bool const taken = kb_xfer || (kb_cond && PC != kb_seq);
++	int const e = kb_cond && taken ? kb_exec_taken : kb_exec;
++	int const cycle = 2 + kb_wait;
++
++	// the instruction's bytes have to be in the queue before it runs
++	int stall = 0;
++	if(kb_queue < kb_len) {
++		int const words = (kb_len - kb_queue + 1) >> 1;
++		stall = std::max(0, words * cycle - kb_bus);
++		kb_bus = 0;
++		kb_queue += 2 * words;
++	}
++	kb_queue -= kb_len;
++
++	// data cycles hold the instruction for their wait states; the rest of
++	// the time the bus fills the queue
++	int const t = e + kb_data * kb_wait;
++	int free_bus = e - 2 * kb_data;
++	if(taken) {
++		// the queue is flushed; the table time of a transfer includes
++		// about four states of refetching at the target
++		kb_queue = 0;
++		kb_bus = 0;
++		free_bus = 4;
++	}
++	if(free_bus > 0)
++		kb_bus += free_bus;
++	while(kb_queue <= 2 && kb_bus >= cycle) {
++		kb_queue += 2;
++		kb_bus -= cycle;
++	}
++	if(kb_queue > 2)
++		kb_bus = 0;    // queue full, the bus idles
++
++	if(kb_profile) {
++		kb_prof_n[kb_op]++;
++		kb_prof_mame[kb_op] += mame_states;
++		kb_prof_kb[kb_op] += t + stall;
++		kb_prof_stall += stall;
++		kb_prof_wait += kb_data * kb_wait;
++	}
++	return t + stall;
++}
++
++int mcs96_device::kb_irq(uint16_t sp)
++{
++	// push PC, read the vector (external), flush the queue
++	bool const xs = kb_ext(sp);
++	int const d = (xs ? 1 : 0) + 1;
++	kb_queue = 0;
++	kb_bus = 4;
++	if(kb_profile) { kb_prof_n[0x1ff]++; kb_prof_kb[0x1ff] += (xs ? 18 : 16) + d * kb_wait; }
++	return (xs ? 18 : 16) + d * kb_wait;
++}
++
++void mcs96_device::kb_report()
++{
++	if(!kb_profile)
++		return;
++	uint64_t n = 0, mame = 0, kb = 0;
++	std::vector<int> ops;
++	for(int i = 0; i != 0x200; i++) {
++		n += kb_prof_n[i]; mame += kb_prof_mame[i]; kb += kb_prof_kb[i];
++		if(kb_prof_n[i]) ops.push_back(i);
++	}
++	std::sort(ops.begin(), ops.end(), [this](int a, int b) { return kb_prof_kb[a] > kb_prof_kb[b]; });
++	printf("BH kb: rozkazow %llu, stany MAME %llu, stany KB %llu (w tym oczekiwanie %llu, pusta kolejka %llu)\n",
++			(unsigned long long)n, (unsigned long long)mame, (unsigned long long)kb,
++			(unsigned long long)kb_prof_wait, (unsigned long long)kb_prof_stall);
++	for(size_t i = 0; i != ops.size() && i != 30; i++) {
++		int const o = ops[i];
++		printf("BH kb op %03x: %10llu razy, MAME %5.2f, KB %5.2f stanow\n", o, (unsigned long long)kb_prof_n[o],
++				double(kb_prof_mame[o]) / kb_prof_n[o], double(kb_prof_kb[o]) / kb_prof_n[o]);
++	}
++}
++
+ #include "cpu/mcs96/mcs96.hxx"
 diff --git a/src/devices/cpu/mcs96/mcs96.h b/src/devices/cpu/mcs96/mcs96.h
-index e1cd6e2b..920151ed 100644
+index e1cd6e2b..a7d5c432 100644
 --- a/src/devices/cpu/mcs96/mcs96.h
 +++ b/src/devices/cpu/mcs96/mcs96.h
-@@ -73,6 +73,7 @@ protected:
+@@ -49,6 +49,7 @@ protected:
+ 	// device-level overrides
+ 	virtual void device_start() override ATTR_COLD;
+ 	virtual void device_reset() override ATTR_COLD;
++	virtual void device_stop() override ATTR_COLD;
+ 
+ 	// device_execute_interface overrides
+ 	virtual uint32_t execute_min_cycles() const noexcept override;
+@@ -73,6 +74,7 @@ protected:
  
  	int icount, bcount, inst_state, cycles_scaling;
  	uint8_t pending_irq;
@@ -372,6 +890,53 @@ index e1cd6e2b..920151ed 100644
  	uint16_t PC, PPC, PSW;
  	uint16_t OP1;
  	uint8_t OP2, OP3, OPI;
+@@ -86,10 +88,43 @@ protected:
+ 
+ 	void recompute_bcount(uint64_t event_time);
+ 
+-	inline void next(int cycles) { icount -= cycles_scaling*cycles; inst_state = STATE_FETCH; }
+-	inline void next_noirq(int cycles) { icount -= cycles_scaling*cycles; inst_state = STATE_FETCH_NOIRQ; }
++	inline void next(int cycles) { icount -= cycles_scaling*(kb_timing ? kb_finish(cycles) : cycles); inst_state = STATE_FETCH; }
++	inline void next_noirq(int cycles) { icount -= cycles_scaling*(kb_timing ? kb_finish(cycles) : cycles); inst_state = STATE_FETCH_NOIRQ; }
++
++	// BH D-70: 80C196KB instruction timing. The MAME tables above are the
++	// NMOS 8096 ones; with kb_timing the state counts come from the 80C196KB
++	// tables instead (separate figures for operands behind the memory
++	// controller), and a bus model adds what the KB tables leave out: wait
++	// states on every external bus cycle and the prefetch queue running dry
++	// when code is fetched from slow external memory. kb_decode() looks at the
++	// instruction before it runs, kb_finish() settles its time in next().
++	bool kb_timing = false;
++	int kb_wait = 0;                // wait states per external bus cycle
++	int kb_exec = -1, kb_exec_taken = 0; // table states (-1: use MAME's)
++	int kb_data = 0;                // external data bus cycles
++	int kb_len = 0;                 // instruction length in bytes
++	uint16_t kb_seq = 0;            // address of the next instruction in sequence
++	bool kb_cond = false;           // conditional branch, taken if PC != kb_seq
++	bool kb_xfer = false;           // always transfers control
++	int kb_queue = 0;               // bytes in the prefetch queue
++	int kb_bus = 0;                 // bus states put into the next queue word
++	int kb_op = 0;                  // opcode (0x100 | op when prefixed), for the profile
++	bool kb_profile = false;
++	uint64_t kb_prof_n[0x200] = {}, kb_prof_mame[0x200] = {}, kb_prof_kb[0x200] = {}, kb_prof_stall = 0, kb_prof_wait = 0;
++	void kb_decode();
++	int kb_finish(int mame_states);
++	int kb_irq(uint16_t sp);
++	void kb_report();
+ 	void check_irq();
+-	inline uint8_t read_pc() { return m_pr8(PC++); }
++	// External bus wait states (BH D-70): wait_clocks is added per external
++	// bus cycle. Instruction bytes are fetched as words, so every second byte.
++	int wait_clocks = 0;
++	bool wait_fetch_odd = false;
++	inline void bus_wait() { icount -= wait_clocks; }
++	inline uint8_t read_pc() {
++		if(wait_clocks && PC >= 0x100) { wait_fetch_odd = !wait_fetch_odd; if(wait_fetch_odd) bus_wait(); }
++		return m_pr8(PC++);
++	}
+ 
+ 	void int_mask_w(u8 data);
+ 	u8 int_mask_r();
 diff --git a/src/devices/cpu/mcs96/mcs96make.py b/src/devices/cpu/mcs96/mcs96make.py
 index 0acb3c2e..27205a36 100644
 --- a/src/devices/cpu/mcs96/mcs96make.py
@@ -395,10 +960,10 @@ index 0acb3c2e..27205a36 100644
      try:
          f = open(argv[4], "w")
 diff --git a/src/devices/cpu/mcs96/mcs96ops.lst b/src/devices/cpu/mcs96/mcs96ops.lst
-index eaca40d2..fe0ac7a5 100644
+index eaca40d2..68e3631c 100644
 --- a/src/devices/cpu/mcs96/mcs96ops.lst
 +++ b/src/devices/cpu/mcs96/mcs96ops.lst
-@@ -4,16 +4,26 @@ fetch
+@@ -4,19 +4,33 @@ fetch
  	m_long_index = false;
  	if(irq_requested) {
  		int level;
@@ -428,9 +993,25 @@ index eaca40d2..fe0ac7a5 100644
 -		PC = any_r16(0x2000+2*OP1);
 +		PC = any_r16(vector);
  		check_irq();
++		if(kb_timing)
++			icount -= cycles_scaling*kb_irq(TMP);
  	}
  	PPC = PC;
-@@ -1542,6 +1552,21 @@ c0    st    direct_2w
++	if(kb_timing)
++		kb_decode();
+ 	if(debugger_enabled())
+ 		debugger_instruction_hook(PC);
+ 	OP1 = read_pc();
+@@ -29,6 +43,8 @@ fetch
+ fetch_noirq
+ 	m_long_index = false;
+ 	PPC = PC;
++	if(kb_timing)
++		kb_decode();
+ 	if(debugger_enabled())
+ 		debugger_instruction_hook(PC);
+ 	OP1 = read_pc();
+@@ -1542,6 +1558,21 @@ c0    st    direct_2w
  	next(4);
  
  c1    bmov  direct_2w 196
@@ -452,7 +1033,7 @@ index eaca40d2..fe0ac7a5 100644
  
  c2    st    indirect_2w
  	any_w16(OP1, reg_r16(OP2));
-@@ -1556,6 +1581,23 @@ c4    stb   direct_2b
+@@ -1556,6 +1587,23 @@ c4    stb   direct_2b
  	next(4);
  
  c5    cmpl  direct_2w 196
@@ -476,7 +1057,7 @@ index eaca40d2..fe0ac7a5 100644
  
  c6    stb   indirect_2b
  	any_w8(OP1, reg_r8(OP2));
-@@ -1604,6 +1646,22 @@ cc    pop   direct_1w
+@@ -1604,6 +1652,22 @@ cc    pop   direct_1w
  	next(12); // +2 when external sp
  
  cd    bmovi direct_2w 196
@@ -499,7 +1080,7 @@ index eaca40d2..fe0ac7a5 100644
  
  ce    pop   indirect_1w
  	TMP = reg_r16(0x18);
-@@ -1832,8 +1890,24 @@ f3    popf  none
+@@ -1832,8 +1896,24 @@ f3    popf  none
  	next_noirq(9); // +4 for external sp
  
  f4    pusha none 196
@@ -875,10 +1456,10 @@ index bb9d7ae2..e93d826e 100644
  		local function forget_pointers()
 diff --git a/src/mame/roland/bh_d70_shm.h b/src/mame/roland/bh_d70_shm.h
 new file mode 100644
-index 00000000..8afb57d7
+index 00000000..dcb9d024
 --- /dev/null
 +++ b/src/mame/roland/bh_d70_shm.h
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,123 @@
 +// license:GPL-3.0+
 +// copyright-holders:Bronisław Hońca
 +/***************************************************************************
@@ -905,13 +1486,17 @@ index 00000000..8afb57d7
 +namespace bh_d70 {
 +
 +constexpr std::uint32_t SHM_MAGIC = 0x42483730;   // "BH70"
-+constexpr std::uint32_t SHM_VERSION = 3;
++constexpr std::uint32_t SHM_VERSION = 4;
 +
 +// --- panel: ekran, diody i rozkazy --------------------------------------
 +// Ekran firmware'u ma 240 x 64 piksele, jeden bit na piksel (zapalony = 1).
 +constexpr std::uint32_t EKRAN_SZER = 240;
 +constexpr std::uint32_t EKRAN_WYS = 64;
 +constexpr std::uint32_t EKRAN_BAJTOW = EKRAN_SZER * EKRAN_WYS / 8;
++
++// Pamięć instrumentu widziana przez przeglądarkę brzmień (wersja 4)
++constexpr std::uint32_t PAMIEC_BATERIA = 0x8000;   // pamięć z baterią: brzmienia
++constexpr std::uint32_t PAMIEC_ROBOCZA = 0x4000;   // RAM procesora 0xC000-0xFFFF
 +
 +// Pierścień rozkazów z panelu wtyczki do emulatora (naciśnięcia, suwaki, pokrętło).
 +constexpr std::uint32_t ROZKAZOW = 256;
@@ -972,6 +1557,15 @@ index 00000000..8afb57d7
 +	std::atomic<std::uint32_t> przyciski_hi;   // banki KEY4-KEY7
 +	std::atomic<std::uint32_t> suwaki_lo;      // wejscia analogowe 0-3, po bajcie (0-100)
 +	std::atomic<std::uint32_t> suwaki_hi;      // wejscia analogowe 4-7
++
++	// --- pamiec instrumentu (wersja 4) ---
++	// Kopia pamieci z bateria (brzmienia, 32 KB) i pamieci roboczej procesora
++	// (adresy 0xC000-0xFFFF, 16 KB). Z niej przegladarka brzmien czyta nazwy
++	// i to, co jest teraz wybrane. Emulator odswieza ja kilka razy na sekunde;
++	// licznik jest nieparzysty w trakcie kopiowania (czytajacy powtarza wtedy odczyt).
++	std::atomic<std::uint32_t> pamiec_licznik;
++	std::uint8_t pamiec_bateria[PAMIEC_BATERIA];
++	std::uint8_t pamiec_robocza[PAMIEC_ROBOCZA];
 +};
 +
 +inline std::uint32_t shm_queued(const shm_block *b)
@@ -4634,7 +5228,7 @@ index 00000000..28705986
 +
 +#endif // MAME_ROLAND_MB87424_H
 diff --git a/src/mame/roland/roland_d70.cpp b/src/mame/roland/roland_d70.cpp
-index eff025ec..a28f1b7e 100644
+index eff025ec..acbc3767 100644
 --- a/src/mame/roland/roland_d70.cpp
 +++ b/src/mame/roland/roland_d70.cpp
 @@ -9,16 +9,19 @@
@@ -4921,7 +5515,7 @@ index eff025ec..a28f1b7e 100644
  	{
  	}
  
-@@ -202,36 +309,34 @@ public:
+@@ -202,36 +309,39 @@ public:
  
  protected:
  	virtual void machine_start() override ATTR_COLD;
@@ -4938,6 +5532,11 @@ index eff025ec..a28f1b7e 100644
  	void ksga_io_w(offs_t offset, u8 data);
  	u16 port0_r();
 +	bool m_lp_irq = false;
++	u64 m_diag_polls = 0, m_diag_stale = 0;
++	void diag_exit() {
++		std::fprintf(stderr, "BH przerwanie LP: odczytow P0.7 %llu, nieaktualnych %llu\n",
++			(unsigned long long)m_diag_polls, (unsigned long long)m_diag_stale);
++	}
  	u8 port1_r();
  	u8 port2_r();
  	void port1_w(u8 data);
@@ -4967,7 +5566,7 @@ index eff025ec..a28f1b7e 100644
  
  	void d70_map(address_map &map) ATTR_COLD;
  
-@@ -240,118 +345,258 @@ private:
+@@ -240,118 +350,274 @@ private:
  
  	memory_view m_bank_view;
  	memory_share_creator<u16> m_ram;
@@ -5093,6 +5692,8 @@ index eff025ec..a28f1b7e 100644
  
  void roland_d70_state::machine_start() {
  	m_bank_view.select(0);
++	if (std::getenv("BH_D70_GLOSY"))
++		machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&roland_d70_state::diag_exit, this));
  	m_rom_bank->configure_entries(0, 8, memregion("maincpu")->base(), 0x4000);
 -	m_ram_bank->configure_entries(0, 2, &m_ram[0], 0x4000);
  	m_cpu->space(AS_PROGRAM).install_ram(0xc000, 0xffff, &m_ram[0]);
@@ -5218,6 +5819,20 @@ index eff025ec..a28f1b7e 100644
 +// second attack ~0.5 s after the note).
  u16 roland_d70_state::port0_r() {
 -	return 0x00;
++	// The chips run lazily (on access and at the end of a time slice), so the
++	// line seen here could be stale: bring them up to now first.
++	// BH_D70_IRQ_STARY=1 keeps the old behaviour; BH_D70_GLOSY=1 counts the polls
++	// where the line had changed.
++	static bool const stary = std::getenv("BH_D70_IRQ_STARY") != nullptr;
++	static bool const licz = std::getenv("BH_D70_GLOSY") != nullptr;
++	bool const przed = m_lp_irq;
++	if (!stary || licz)
++		m_snd->sync();
++	if (licz && !machine().side_effects_disabled()) {
++		m_diag_polls++;
++		if (m_lp_irq != przed) m_diag_stale++;
++		if (stary) return przed ? 0x80 : 0x00;
++	}
 +	return m_lp_irq ? 0x80 : 0x00;
  }
  
@@ -5275,7 +5890,7 @@ index eff025ec..a28f1b7e 100644
  					m_sw_scan_index += 1;
  				}
  			} else {
-@@ -359,6 +604,31 @@ void roland_d70_state::port1_w(u8 data) {
+@@ -359,6 +625,31 @@ void roland_d70_state::port1_w(u8 data) {
  			}
  		}
  	} else {
@@ -5307,7 +5922,7 @@ index eff025ec..a28f1b7e 100644
  		m_sw_scan_mode = 0;
  		m_sw_scan_index = 0;
  		m_sw_scan_bank = -1;
-@@ -366,7 +636,37 @@ void roland_d70_state::port1_w(u8 data) {
+@@ -366,7 +657,37 @@ void roland_d70_state::port1_w(u8 data) {
  
  	m_sw_scan_state = data;
  
@@ -5346,7 +5961,7 @@ index eff025ec..a28f1b7e 100644
  }
  
  u8 roland_d70_state::port2_r() {
-@@ -380,42 +680,6 @@ void roland_d70_state::port2_w(u8 data) {
+@@ -380,42 +701,6 @@ void roland_d70_state::port2_w(u8 data) {
  	m_selected_slider = data >> 5;
  }
  
@@ -5389,7 +6004,7 @@ index eff025ec..a28f1b7e 100644
  u8 roland_d70_state::snd_io_r(offs_t offset) {
  	// logerror("lp read %x\n", offset);
  	// lots of offset modification magic to achieve the following:
-@@ -428,7 +692,7 @@ u8 roland_d70_state::snd_io_r(offs_t offset) {
+@@ -428,7 +713,7 @@ u8 roland_d70_state::snd_io_r(offs_t offset) {
  	if (offset == 0x01 || offset == 0x21)
  		offset ^= 0x20; // remove when PCM data readback via sound chip is confirmed to work
  	if (offset < 0x20)
@@ -5398,7 +6013,7 @@ index eff025ec..a28f1b7e 100644
  	if (offset < 0x40)
  		offset -= 0x20;
  
-@@ -463,19 +727,382 @@ void roland_d70_state::snd_io_w(offs_t offset, u8 data) {
+@@ -463,19 +748,382 @@ void roland_d70_state::snd_io_w(offs_t offset, u8 data) {
  	//  11/13/15/17 - voice enable mask (11 = least significant 8 bits, 17 = most
  	//  significant 8 bits) 1A - ?? 1F - voice select
  	if (offset < 0x20) {
@@ -5788,7 +6403,7 @@ index eff025ec..a28f1b7e 100644
  
  TIMER_DEVICE_CALLBACK_MEMBER(roland_d70_state::samples_timer_cb) {
  }
-@@ -490,17 +1117,167 @@ void roland_d70_state::d70_map(address_map &map) {
+@@ -490,17 +1138,179 @@ void roland_d70_state::d70_map(address_map &map) {
  	map(0x0400, 0x07ff).rw(FUNC(roland_d70_state::ksga_io_r), FUNC(roland_d70_state::ksga_io_w));
  	map(0x0800, 0x0802).rw(m_lcd, FUNC(t6963c_device::read), FUNC(t6963c_device::write)).umask16(0x00ff);
  	map(0x0900, 0x09ff).rw(FUNC(roland_d70_state::snd_io_r), FUNC(roland_d70_state::snd_io_w));
@@ -5899,6 +6514,18 @@ index eff025ec..a28f1b7e 100644
 +	b->suwaki_lo.store(suw[0], std::memory_order_relaxed);
 +	b->suwaki_hi.store(suw[1], std::memory_order_relaxed);
 +	b->ekran_licznik.fetch_add(1, std::memory_order_release);
++
++	// Kopia pamieci dla przegladarki brzmien: nazwy i biezacy wybor. Co 32.
++	// klatke, czyli okolo 8 razy na sekunde -- wystarczy, a kopiowanie 48 KB
++	// nic nie kosztuje.
++	if (b->version >= 4 && (m_ekran_klatka % 32) == 0)
++	{
++		b->pamiec_licznik.fetch_add(1, std::memory_order_acq_rel);   // nieparzysty: kopiuje
++		std::atomic_thread_fence(std::memory_order_release);
++		std::memcpy(b->pamiec_bateria, m_sram.get(), bh_d70::PAMIEC_BATERIA);
++		std::memcpy(b->pamiec_robocza, &m_ram[0], bh_d70::PAMIEC_ROBOCZA);   // slowa little-endian = bajty procesora
++		b->pamiec_licznik.fetch_add(1, std::memory_order_release);
++	}
 +	return wynik;
 +}
 +
@@ -5960,7 +6587,7 @@ index eff025ec..a28f1b7e 100644
  	maincpu.set_addrmap(AS_PROGRAM, &roland_d70_state::d70_map);
  	maincpu.serial_tx_cb().set("mdout", FUNC(midi_port_device::write_txd));
  	maincpu.in_p0_cb().set(FUNC(roland_d70_state::port0_r));
-@@ -514,31 +1291,44 @@ void roland_d70_state::d70(machine_config &config) {
+@@ -514,31 +1324,44 @@ void roland_d70_state::d70(machine_config &config) {
  	maincpu.ach3_cb().set(FUNC(roland_d70_state::ach3_r));
  	maincpu.ach4_cb().set(FUNC(roland_d70_state::ach4_r));
  
@@ -6013,7 +6640,7 @@ index eff025ec..a28f1b7e 100644
  	mdin.rxd_handler().append("mdthru", FUNC(midi_port_device::write_txd));
  
  	MIDI_PORT(config, "mdout", midiout_slot, "midiout");
-@@ -548,6 +1338,12 @@ void roland_d70_state::d70(machine_config &config) {
+@@ -548,6 +1371,12 @@ void roland_d70_state::d70(machine_config &config) {
  }
  
  void roland_d70_state::init_d70() {
@@ -6026,7 +6653,7 @@ index eff025ec..a28f1b7e 100644
  	// Roland did a fair amount of scrambling on the address and data lines.
  	// Only the first 0x80 bytes of the ROMs are readable text in a raw dump.
  	// The U-110 actually checks some of these header bytes, but it uses
-@@ -610,11 +1406,12 @@ ROM_START(d70)
+@@ -610,11 +1439,12 @@ ROM_START(d70)
  	ROM_REGION(0x600000, "pcm", ROMREGION_ERASEFF) // ROMs after descrambling
  
  	ROM_REGION(0x400, "lcd:cgrom", 0)
@@ -6043,10 +6670,10 @@ index eff025ec..a28f1b7e 100644
 +SYST(1991, d70, 0, 0, d70, d70, roland_d70_state, init_d70, "Roland", "D-70 Super LA Synthesizer", 0)
 diff --git a/src/mame/roland/roland_d70_snd.cpp b/src/mame/roland/roland_d70_snd.cpp
 new file mode 100644
-index 00000000..3ce996ce
+index 00000000..c4f52a1a
 --- /dev/null
 +++ b/src/mame/roland/roland_d70_snd.cpp
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,515 @@
 +// license:GPL-3.0+
 +// copyright-holders:Bronisław Hońca
 +/***************************************************************************
@@ -6127,6 +6754,10 @@ index 00000000..3ce996ce
 +
 +	m_stream = stream_alloc(0, 2, clock() / 512); // 32 kHz
 +
++	m_diag_glosy = std::getenv("BH_D70_GLOSY") != nullptr;
++	if (char const *m = std::getenv("BH_D70_MUTE"))
++		m_diag_mute = atoi(m);
++
 +	// wyjscie dla wtyczki AU: pamiec wspoldzielona
 +	if (char const *shm = std::getenv("BH_D70_SHM"))
 +	{
@@ -6147,6 +6778,17 @@ index 00000000..3ce996ce
 +		std::fflush(stderr);
 +		m_pull_thread = std::make_unique<std::thread>([this, blok] { pull_test_thread(blok); });
 +	}
++}
++
++void roland_d70_sound_device::device_stop()
++{
++	if (!m_diag_glosy)
++		return;
++	std::fprintf(stderr, "BH glosy: najwiecej naraz %u\n", m_diag_max_active);
++	for (unsigned v = 0; v < 32; v++)
++		std::fprintf(stderr, "BH glos %2u: wlaczony %7u ramek, LP %.3g, po TVF %.3g, krok %04x-%04x, petla %04x\n", v, m_diag_on[v], m_diag_lp[v], m_diag_tvf[v],
++			m_diag_step_min[v], m_diag_step_max[v], m_diag_loop[v]);
++	std::fflush(stderr);
 +}
 +
 +void roland_d70_sound_device::device_reset()
@@ -6184,6 +6826,16 @@ index 00000000..3ce996ce
 +{
 +	m_stream->update();
 +	m_tvf->write(offset, data);
++	// development aid: BH_D70_TVFLOG=<from s>,<to s> logs the TVF writes in that window
++	static char const *const log = std::getenv("BH_D70_TVFLOG");
++	if (log)
++	{
++		double od = 0, doo = 0;
++		std::sscanf(log, "%lf,%lf", &od, &doo);
++		double const t = machine().time().as_double();
++		if (t >= od && t <= doo)
++			std::fprintf(stderr, "BH tvf %.6f %02x=%02x\n", t, unsigned(offset), unsigned(data));
++	}
 +}
 +
 +u8 roland_d70_sound_device::rcc_r(offs_t offset)
@@ -6493,6 +7145,27 @@ index 00000000..3ce996ce
 +		for (size_t v = 0; v < voices.size(); v++)
 +			tvf_in[v] = bus_tap(voices[v], 21);
 +		m_tvf->processFrame<lpLib::LP::VoiceCount>(tvf_in.data(), tvf_out.data());
++		if (m_diag_glosy)
++		{
++			u32 active = 0;
++			for (unsigned v = 0; v < 32; v++)
++			{
++				double const a = double(tvf_in[v]), b = double(tvf_out[v]);
++				m_diag_lp[v] += a * a;
++				m_diag_tvf[v] += b * b;
++				auto const st = m_lp->voiceState(v);
++				if (st.enabled)
++				{
++					if (!m_diag_on[v] || st.step < m_diag_step_min[v]) m_diag_step_min[v] = st.step;
++					if (!m_diag_on[v] || st.step > m_diag_step_max[v]) m_diag_step_max[v] = st.step;
++					m_diag_loop[v] = st.loop;
++					m_diag_on[v]++; active++;
++				}
++			}
++			m_diag_max_active = std::max(m_diag_max_active, active);
++		}
++		if (m_diag_mute >= 0 && m_diag_mute < 32)
++			tvf_out[m_diag_mute] = 0;
 +
 +		rccLib::RCC::Voices rcc_in{};
 +		for (size_t v = 0; v < rcc_in.size(); v++)
@@ -6518,10 +7191,10 @@ index 00000000..3ce996ce
 +}
 diff --git a/src/mame/roland/roland_d70_snd.h b/src/mame/roland/roland_d70_snd.h
 new file mode 100644
-index 00000000..8220577f
+index 00000000..23cf123b
 --- /dev/null
 +++ b/src/mame/roland/roland_d70_snd.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,125 @@
 +// license:GPL-3.0+
 +// copyright-holders:Bronisław Hońca
 +/***************************************************************************
@@ -6570,6 +7243,9 @@ index 00000000..8220577f
 +	u8 rcc_r(offs_t offset);
 +	void rcc_w(offs_t offset, u8 data);
 +
++	// brings the chips up to the current time (the CPU polls the LP interrupt line)
++	void sync() { if (!machine().side_effects_disabled()) m_stream->update(); }
++
 +	// --- odbior probek na zadanie (proba pod wtyczke AU) ---------------------
 +	// W wtyczce gospodarz pyta "daj N probek", a emulacja ma przesunac sie
 +	// dokladnie o tyle. Tutaj robimy to najkrocsza droga: uklad wkłada probki
@@ -6593,6 +7269,7 @@ index 00000000..8220577f
 +	virtual void device_start() override ATTR_COLD;
 +	virtual void device_reset() override ATTR_COLD;
 +	virtual void sound_stream_update(sound_stream &stream) override;
++	virtual void device_stop() override ATTR_COLD;
 +
 +private:
 +	devcb_write_line m_int_cb;
@@ -6604,6 +7281,16 @@ index 00000000..8220577f
 +	std::unique_ptr<tvfLib::TVFEmulator> m_tvf;
 +	std::unique_ptr<rccLib::RCC> m_rcc;
 +	s32 m_serial_delay[4];
++
++	// development aid (BH_D70_GLOSY=1): energy per LP voice before and after the TVF,
++	// frames each voice was enabled; BH_D70_MUTE=<v> silences voice v before the RCC
++	bool m_diag_glosy = false;
++	int m_diag_mute = -1;
++	double m_diag_lp[32] = {}, m_diag_tvf[32] = {};
++	u32 m_diag_on[32] = {};
++	u16 m_diag_step_min[32] = {}, m_diag_step_max[32] = {};
++	u16 m_diag_loop[32] = {};
++	u32 m_diag_max_active = 0;
 +
 +	// development aid: level per RCC output slot
 +	double m_slot_peak[8];

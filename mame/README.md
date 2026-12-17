@@ -4,7 +4,7 @@ BHD-70 runs a modified build of MAME as its engine: the `d70` executable inside 
 app bundle. Under the GPL-3.0 the source of *that* build has to travel with the program,
 so it is here.
 
-- `d70-poprawki-do-mame.patch` — all 32 changes as one patch
+- `d70-poprawki-do-mame.patch` — all 37 changes as one patch
 - base commit of `mamedev/mame`: `b9252e738e04140fe8ebf58a8b283a818dc5b497`
 
 To build the engine:

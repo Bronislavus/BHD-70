@@ -658,6 +658,29 @@ int bhd70_poziom_suwaka(const BHD70Engine *e, uint8_t numer)
 	return int((slowo >> ((numer % 4) * 8)) & 0xff);
 }
 
+uint32_t bhd70_pamiec(const BHD70Engine *e, uint8_t *bateria, uint8_t *robocza)
+{
+	if (!e || !e->blok || e->blok->version < 4 || !bateria || !robocza) return 0;
+	auto const *b = e->blok;
+	// Emulator kopiuje pamiec kilka razy na sekunde; w trakcie licznik jest
+	// nieparzysty. Czytamy, az trafimy na spokojna chwile.
+	for (int proba = 0; proba < 8; proba++)
+	{
+		uint32_t const przed = b->pamiec_licznik.load(std::memory_order_acquire);
+		if (przed == 0) return 0;
+		if (przed & 1)
+		{
+			std::this_thread::yield();
+			continue;
+		}
+		std::memcpy(bateria, b->pamiec_bateria, bh_d70::PAMIEC_BATERIA);
+		std::memcpy(robocza, b->pamiec_robocza, bh_d70::PAMIEC_ROBOCZA);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (b->pamiec_licznik.load(std::memory_order_acquire) == przed) return przed / 2;
+	}
+	return 0;
+}
+
 uint32_t bhd70_learn_cel(const BHD70Engine *e)
 {
 	if (!e || !e->blok || e->blok->version < 2) return 0;

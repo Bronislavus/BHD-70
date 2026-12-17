@@ -31,10 +31,12 @@ LOG="build.log"
 # wydanym publicznie tego folderu nie ma – tam Sources/_shared jest już na miejscu
 # i zostaje nietknięte, bo inaczej nikt obcy by tego nie zbudował.
 if [ -d "$SHARED/BHStyle" ]; then
-    echo "🔗 Wspólne pliki: BHStyle"
+    echo "🔗 Wspólne pliki: BHStyle, BHUpdate"
     rm -rf Sources/_shared
-    mkdir -p Sources/_shared/BHStyle
+    mkdir -p Sources/_shared/BHStyle Sources/_shared/BHUpdate
     cp "$SHARED/BHStyle/"*.swift Sources/_shared/BHStyle/
+    # Powiadomienie o nowej wersji (czyta wersje.json ze strony raz na dobę)
+    cp "$SHARED/BHUpdate/"*.swift Sources/_shared/BHUpdate/
     # Zdjęcie z nagłówka strony – tło górnej części okna (wspólne dla serii)
     mkdir -p Zasoby && cp "$SHARED/design/hero.jpg" Zasoby/hero.jpg
     cat > Sources/_shared/_NIE_EDYTUJ.swift <<NOTE
@@ -43,6 +45,7 @@ if [ -d "$SHARED/BHStyle" ]; then
 NOTE
 else
     [ -d Sources/_shared/BHStyle ] || { echo "❌ Brak Sources/_shared/BHStyle – niepełny kod źródłowy."; exit 1; }
+    [ -d Sources/_shared/BHUpdate ] || { echo "❌ Brak Sources/_shared/BHUpdate – niepełny kod źródłowy."; exit 1; }
     [ -f Zasoby/hero.jpg ] || { echo "❌ Brak Zasoby/hero.jpg – niepełny kod źródłowy."; exit 1; }
     echo "🔗 Wspólne pliki: te, które są w Sources/_shared (brak ~/Developer/shared)"
 fi

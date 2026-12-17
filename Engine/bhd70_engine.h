@@ -103,6 +103,15 @@ uint64_t bhd70_przyciski(const BHD70Engine *e);
 // Gdzie stoi wejscie analogowe `numer` (0-7): 0-100. Zwraca -1, gdy nie wiadomo.
 int bhd70_poziom_suwaka(const BHD70Engine *e, uint8_t numer);
 
+// --- pamiec instrumentu: przegladarka brzmien ---------------------------
+enum {
+	BHD70_PAMIEC_BATERIA = 0x8000,   // pamiec z bateria: brzmienia i ich nazwy
+	BHD70_PAMIEC_ROBOCZA = 0x4000    // RAM procesora, adresy 0xC000-0xFFFF
+};
+// Kopiuje obie pamieci do `bateria` i `robocza`. Zwraca licznik odswiezenia
+// (rosnie z kazda nowa kopia); 0 = kopii jeszcze nie ma i bufory sa nietkniete.
+uint32_t bhd70_pamiec(const BHD70Engine *e, uint8_t *bateria, uint8_t *robocza);
+
 // Diagnostyka dla okna wtyczki.
 uint32_t bhd70_kolejka_ramek(const BHD70Engine *e);
 uint32_t bhd70_brakow(const BHD70Engine *e);

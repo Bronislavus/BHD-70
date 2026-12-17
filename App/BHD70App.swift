@@ -9,6 +9,12 @@ struct BHD70App: App {
     @StateObject private var instrument = Instrument()
     @StateObject private var ustawienia = Ustawienia()
 
+    init() {
+        // Raz na dobę, po cichu, kilka sekund po starcie: czy na stronie jest nowsza
+        // wersja (wersje.json). Niczego o użytkowniku nie wysyła; da się wyłączyć w menu.
+        BHUpdateChecker.shared.checkOnLaunch()
+    }
+
     var body: some Scene {
         WindowGroup("BHD-70") {
             // Dopóki nie ma oprogramowania z własnego D-70, instrument nie ma
@@ -37,6 +43,7 @@ struct BHD70App: App {
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button(tr("O programie BHD-70", "About BHD-70")) { Credits.showAboutPanel() }
+                UpdateMenuItems()
             }
             CommandGroup(after: .appSettings) {
                 Button(tr("Audio i MIDI…", "Audio and MIDI…")) { instrument.pokazUstawienia = true }
